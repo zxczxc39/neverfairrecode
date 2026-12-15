@@ -1,1 +1,0 @@
-{"name":"neverfair-api","private":true,"scripts":{"check":"tsc --noEmit"},"dependencies":{"@supabase/supabase-js":"^2.49.0"},"devDependencies":{"@vercel/node":"^5.0.0","typescript":"^5.7.0","@types/node":"^22.0.0"}}
