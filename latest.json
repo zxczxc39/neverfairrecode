@@ -1,0 +1,10 @@
+{
+  "version": "1.14.0",
+  "notes": "Профиль, статистика по аккаунтам и обновления лаунчера",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRMDkyVlIyUFV1eFZsNzZ6bTZYT0dTRVozYm5sYU96aEZaZjh0NHBONE1ITlh3dU1wbFJHQTgxSnFmUENvNXpOVWQvR1JuaU9uOERPazhnYUhSb0Nhc1VTVUJCQXhXdGdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzE0NDI0CWZpbGU6TmV2ZXJGYWlyIFJlY29kZV8xLjE0LjBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjEuMTQuMApobW4vMGdrYjNydCs4cHhLMWNTTU83RldMYml6MWVvLzNjOVhMNTdoZmw2OWdnRUpUODlyRVhRUlVndko2eVJxZXh3WjJwbUY1a000dldKUkU0WndEUT09Cg==",
+      "url": "https://neverfairrecode.vercel.app/NeverFair-Setup.exe?v=1.14.0"
+    }
+  }
+}

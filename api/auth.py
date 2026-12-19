@@ -18,13 +18,15 @@ class Failure(Exception):
         self.message = message
 
 
-def request(path, data=None, *, public=False, token=None):
+def request(path, data=None, *, public=False, token=None, method=None):
     key = os.environ["SUPABASE_ANON_KEY" if public else "SUPABASE_SERVICE_ROLE_KEY"]
     headers = {"apikey": key, "Content-Type": "application/json"}
     if token or not key.startswith("sb_"):
         headers["Authorization"] = "Bearer " + (token or key)
     url = os.environ["SUPABASE_URL"].rstrip("/") + path
-    req = Request(url, None if data is None else json.dumps(data).encode(), headers)
+    if path == "/rest/v1/profiles":
+        headers["Prefer"] = "return=representation"
+    req = Request(url, None if data is None else json.dumps(data).encode(), headers, method=method)
     try:
         with urlopen(req, timeout=8) as response:
             return json.load(response)
@@ -52,18 +54,23 @@ def chat_signature(uid,expiry,device):
     return hmac.new(os.environ["HWID_SECRET"].encode(),f"chat:{uid}:{expiry}:{device}".encode(),hashlib.sha256).hexdigest()
 
 
+def playtime(user):
+    stats = (user.get("app_metadata") or {}).get("nfr_stats") or {}
+    return {k: stats.get(k, 0) for k in ("seconds", "last_session")}
+
+
 def dispatch(b):
     if not all(os.getenv(k) for k in ("SUPABASE_URL", "SUPABASE_ANON_KEY",
                                        "SUPABASE_SERVICE_ROLE_KEY", "HWID_SECRET")):
         raise Failure(503, "Сервер ещё не настроен")
     action=b.get("action")
-    web=action in ("web_login","web_chat")
+    web=action in ("web_login","web_chat","web_register")
     hwid = "0"*64 if web else b.get("hwid")
     if not isinstance(hwid, str) or not re.fullmatch("[a-f0-9]{64}", hwid):
         raise Failure(400, "Ошибка HWID")
     device = hmac.new(os.environ["HWID_SECRET"].encode(), hwid.encode(), hashlib.sha256).hexdigest()
     action = b.get("action")
-    if action in ("verify", "admin", "social","web_chat"):
+    if action in ("verify", "stats", "admin", "social","web_chat"):
         token = b.get("access_token")
         if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", token):
             raise Failure(401, "Войдите в аккаунт заново")
@@ -81,6 +88,16 @@ def dispatch(b):
                 raise Failure(401,"Войдите заново")
         if not rows or rows[0].pop("banned") or rows[0].pop("hwid_hash") != device:
             raise Failure(403, "Доступ запрещён")
+        if action == "stats":
+            total, last = b.get("seconds"), b.get("last_session")
+            now = int(time.time())
+            if not (type(total) is int and type(last) is int and 0 <= total < now and 0 < last <= now+300):
+                raise Failure(400, "Проверьте время системы")
+            previous = playtime(user)
+            merged = dict(seconds=max(total,previous["seconds"]),last_session=max(last,previous["last_session"]))
+            if previous != merged:
+                request("/auth/v1/admin/users/"+user["id"], {"app_metadata":{"nfr_stats":merged}}, method="PUT")
+            return merged
         if action in ("social","web_chat"):
             from uuid import UUID
             op = b.get("op")
@@ -92,7 +109,7 @@ def dispatch(b):
             return request("/rest/v1/rpc/"+("nfr_groups" if op in groups else "nfr_social"),dict(me=user["id"],device=device,
                 op=op,other_id=target,content=value,older=int(b["older"]) if b.get("older") else None))
         if action == "verify":
-            return {"profile": rows[0]}
+            return {"profile": {**rows[0], **playtime(user)}}
         if rows[0]["role"] == "Tester":
             if b.get("op") != "list":
                 raise Failure(403, "Доступ запрещён")
@@ -127,17 +144,17 @@ def dispatch(b):
     if action == "refresh" and b.get("refresh_token"):
         session = request("/auth/v1/token?grant_type=refresh_token",
                           {"refresh_token": b["refresh_token"]}, public=True)
-    elif action in ("login", "register","web_login"):
+    elif action in ("login", "register","web_login","web_register"):
         nick, pwd = b.get("nickname"), b.get("password")
         if not isinstance(nick, str) or not re.fullmatch("[A-Za-z0-9_]{3,16}", nick):
             raise Failure(400, "Проверьте никнейм")
         if not isinstance(pwd, str) or not 8 <= len(pwd) <= 128:
             raise Failure(400, "Пароль должен содержать от 8 до 128 символов")
-        if action == "register" and pwd != b.get("confirmation"):
+        if action in ("register","web_register") and pwd != b.get("confirmation"):
             raise Failure(400, "Пароли не совпадают")
         found = request("/rest/v1/profiles?select=id&nickname=ilike." + nick.replace("_", "%5C_"))
         email = "nfr-" + nick.lower() + "@accounts.invalid"
-        if action == "register":
+        if action in ("register","web_register"):
             if found:
                 raise Failure(409, "Никнейм занят")
             request("/auth/v1/admin/users", dict(email=email, password=pwd,
@@ -152,16 +169,25 @@ def dispatch(b):
         raise Failure(400, "Неверный запрос")
     user = session["user"]
     if web:
-        rows=request("/rest/v1/profiles?select=id,nickname,uid,username,role,edition,hwid_hash,banned&id=eq."+user["id"])
-        if not rows or rows[0].pop("banned") or not rows[0]["hwid_hash"]:
-            raise Failure(403,"Сначала войдите через лаунчер")
+        rows=request("/rest/v1/profiles?select=id,nickname,uid,username,role,edition,hwid_hash,hwid_tail,created_at,banned&id=eq."+user["id"])
+        if not rows and user.get("user_metadata",{}).get("nickname","").lower()==nick.lower():
+            rows=request("/rest/v1/profiles",dict(id=user["id"],nickname=nick))
+            rows=[{k:rows[0].get(k) for k in ("id","nickname","uid","username","role","edition","hwid_hash","hwid_tail","created_at","banned")}]
+        if not rows or rows[0].pop("banned"):
+            raise Failure(403,"Доступ запрещён")
+        rows[0].update(playtime(user))
+        if not rows[0].get("hwid_hash"):
+            rows[0].pop("hwid_hash",None)
+            return dict(profile=rows[0],access_token=None)
         expiry=str(int(time.time())+3600)
         sig=chat_signature(user["id"],expiry,rows[0].pop("hwid_hash"))
         return dict(profile=rows[0],access_token=user["id"]+"."+expiry+"."+sig)
     profile = request("/rest/v1/rpc/nfr_login", dict(uid=user["id"],
                       nick=user.get("user_metadata", {}).get("nickname", ""),
                       device=device, tail=f"{int(hwid,16)%10000:04}"))
-    names=request("/rest/v1/profiles?select=username&id=eq."+user["id"])
+    names=request("/rest/v1/profiles?select=username,created_at&id=eq."+user["id"])
+    profile.update(playtime(user))
+    profile["created_at"]=names[0]["created_at"] if names else user.get("created_at")
     profile["username"]=names[0]["username"] if names else None
     return dict(profile=profile, access_token=session["access_token"],
                 refresh_token=session["refresh_token"])
