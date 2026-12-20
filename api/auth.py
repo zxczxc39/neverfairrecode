@@ -1,4 +1,5 @@
 """NeverFair Recode. Vercel Python Function, standard library only."""
+from http.cookies import SimpleCookie
 import time
 import hashlib
 import hmac
@@ -29,7 +30,7 @@ def request(path, data=None, *, public=False, token=None, method=None):
     req = Request(url, None if data is None else json.dumps(data).encode(), headers, method=method)
     try:
         with urlopen(req, timeout=8) as response:
-            return json.load(response)
+            return None if response.status==204 else json.load(response)
     except HTTPError as exc:
         body = exc.read(8192).decode(errors="replace")
         if exc.code == 429:
@@ -59,12 +60,12 @@ def playtime(user):
     return {k: stats.get(k, 0) for k in ("seconds", "last_session")}
 
 
-def dispatch(b):
+def dispatch(b, saved=None):
     if not all(os.getenv(k) for k in ("SUPABASE_URL", "SUPABASE_ANON_KEY",
                                        "SUPABASE_SERVICE_ROLE_KEY", "HWID_SECRET")):
         raise Failure(503, "Сервер ещё не настроен")
     action=b.get("action")
-    web=action in ("web_login","web_chat","web_register")
+    web=action in ("web_login","web_chat","web_register","web_resume","web_logout")
     hwid = "0"*64 if web else b.get("hwid")
     if not isinstance(hwid, str) or not re.fullmatch("[a-f0-9]{64}", hwid):
         raise Failure(400, "Ошибка HWID")
@@ -141,7 +142,16 @@ def dispatch(b):
         return request("/rest/v1/rpc/nfr_admin", dict(actor=user["id"], device=device,
                        op=op, target=b.get("target") or None, val=str(b.get("value", "")),
                        pg=int(b.get("page", 0))))
-    if action == "refresh" and b.get("refresh_token"):
+    if action in ("web_resume","web_logout"):
+        if not saved:
+            if action=="web_logout":
+                return {}
+            raise Failure(401,"Вход не сохранён")
+        session=request("/auth/v1/token?grant_type=refresh_token",dict(refresh_token=saved),public=True)
+        if action=="web_logout":
+            request("/auth/v1/logout?scope=local",{},public=True,token=session["access_token"])
+            return {}
+    elif action == "refresh" and b.get("refresh_token"):
         session = request("/auth/v1/token?grant_type=refresh_token",
                           {"refresh_token": b["refresh_token"]}, public=True)
     elif action in ("login", "register","web_login","web_register"):
@@ -170,7 +180,7 @@ def dispatch(b):
     user = session["user"]
     if web:
         rows=request("/rest/v1/profiles?select=id,nickname,uid,username,role,edition,hwid_hash,hwid_tail,created_at,banned&id=eq."+user["id"])
-        if not rows and user.get("user_metadata",{}).get("nickname","").lower()==nick.lower():
+        if action!="web_resume" and not rows and user.get("user_metadata",{}).get("nickname","").lower()==nick.lower():
             rows=request("/rest/v1/profiles",dict(id=user["id"],nickname=nick))
             rows=[{k:rows[0].get(k) for k in ("id","nickname","uid","username","role","edition","hwid_hash","hwid_tail","created_at","banned")}]
         if not rows or rows[0].pop("banned"):
@@ -178,10 +188,10 @@ def dispatch(b):
         rows[0].update(playtime(user))
         if not rows[0].get("hwid_hash"):
             rows[0].pop("hwid_hash",None)
-            return dict(profile=rows[0],access_token=None)
+            return dict(_cookie=session["refresh_token"],profile=rows[0],access_token=None)
         expiry=str(int(time.time())+3600)
         sig=chat_signature(user["id"],expiry,rows[0].pop("hwid_hash"))
-        return dict(profile=rows[0],access_token=user["id"]+"."+expiry+"."+sig)
+        return dict(_cookie=session["refresh_token"],profile=rows[0],access_token=user["id"]+"."+expiry+"."+sig)
     profile = request("/rest/v1/rpc/nfr_login", dict(uid=user["id"],
                       nick=user.get("user_metadata", {}).get("nickname", ""),
                       device=device, tail=f"{int(hwid,16)%10000:04}"))
@@ -203,6 +213,8 @@ class handler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        if hasattr(self,"session_cookie"):
+            self.send_header("Set-Cookie",self.session_cookie)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -223,6 +235,28 @@ class handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(n))
             if not isinstance(data, dict):
                 raise Failure(400, "Неверный запрос")
+            action=data.get("action")
+            if action in ("web_login","web_register","web_resume","web_logout"):
+                if self.headers.get("Origin")!="https://neverfairrecode.vercel.app" or self.headers.get_content_type()!="application/json":
+                    raise Failure(403,"Откройте сайт NeverFair")
+                cookie=SimpleCookie(self.headers.get("Cookie","")).get("__Host-nfr")
+                saved=cookie.value if cookie else ""
+                remember=saved.startswith("p.") if action=="web_resume" else data.get("remember",True) is True
+                flags="; Path=/; Secure; HttpOnly; SameSite=Strict"
+                if action=="web_logout":
+                    self.session_cookie="__Host-nfr=; Max-Age=0"+flags
+                try:
+                    result=dispatch(data,saved[2:])
+                except Failure as err:
+                    if action=="web_logout":
+                        return self.reply(200,{})
+                    if action=="web_resume" and err.status in (401,403):
+                        self.session_cookie="__Host-nfr=; Max-Age=0"+flags
+                    raise
+                if action!="web_logout":
+                    token=result.pop("_cookie")
+                    self.session_cookie="__Host-nfr="+("p." if remember else "s.")+token+flags+("; Max-Age=7776000" if remember else "")
+                return self.reply(200,result)
             self.reply(200, dispatch(data))
         except Failure as e:
             self.reply(e.status, {"error": e.message})
